@@ -15,12 +15,13 @@ os.environ["GUEST_ACCESS_ENABLED"] = "true"
 from backend.app import main
 
 
-class AppClipCheckoutTests(unittest.TestCase):
-    @classmethod
-    def tearDownClass(cls):
-        main.conn.close()
-        os.unlink(_database.name)
+def tearDownModule():
+    # Once for the module: every test class shares this database.
+    main.conn.close()
+    os.unlink(_database.name)
 
+
+class AppClipCheckoutTests(unittest.TestCase):
     def setUp(self):
         main.conn.execute("DELETE FROM books")
         main.conn.commit()
@@ -286,6 +287,92 @@ class AppClipCheckoutTests(unittest.TestCase):
             self.assertEqual(main.require_shelf_reader(guest), guest)
         finally:
             main.GUEST_SHELF_ACCESS_ENABLED = original
+
+
+class LoginThrottleTests(unittest.TestCase):
+    def test_locks_after_the_limit_and_unlocks_as_failures_age_out(self):
+        throttle = main.LoginThrottle(max_failures=3, window_seconds=600)
+        for t in (0, 10, 20):
+            self.assertEqual(throttle.retry_after("ann", now=t), 0)
+            throttle.record_failure("ann", now=t)
+        # Locked until the first failure is ten minutes old.
+        self.assertEqual(throttle.retry_after("ann", now=30), 570)
+        self.assertEqual(throttle.retry_after("ANN ", now=30), 570, "usernames are not case-sensitive here")
+        self.assertEqual(throttle.retry_after("bob", now=30), 0, "other accounts are unaffected")
+        self.assertEqual(throttle.retry_after("ann", now=600), 0)
+
+    def test_success_clears_the_count(self):
+        throttle = main.LoginThrottle(max_failures=2, window_seconds=600)
+        throttle.record_failure("ann", now=0)
+        throttle.reset("ann")
+        throttle.record_failure("ann", now=1)
+        self.assertEqual(throttle.retry_after("ann", now=2), 0)
+
+    def test_tracking_table_is_bounded(self):
+        throttle = main.LoginThrottle(max_failures=5, window_seconds=600)
+        throttle.MAX_TRACKED = 50
+        for i in range(500):
+            throttle.record_failure(f"made-up-{i}", now=i)
+        self.assertLessEqual(len(throttle._failures), 50)
+
+
+class LoginEndpointTests(unittest.TestCase):
+    PASSWORD = "correct horse battery"
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        cls.client = TestClient(main.app)
+
+    def setUp(self):
+        main.conn.execute("DELETE FROM users")
+        main.conn.execute("INSERT INTO users (username, hashed_password) VALUES (?, ?)",
+                          ("ann", main.pwd_context.hash(self.PASSWORD)))
+        main.conn.commit()
+        self.original_throttle = main.login_throttle
+        main.login_throttle = main.LoginThrottle(max_failures=3, window_seconds=900)
+
+    def tearDown(self):
+        main.login_throttle = self.original_throttle
+        main.conn.execute("DELETE FROM users")
+        main.conn.commit()
+
+    def login(self, password, username="ann"):
+        return self.client.post("/token", data={"username": username, "password": password})
+
+    def test_repeated_failures_are_refused_without_checking_the_password(self):
+        for _ in range(3):
+            self.assertEqual(self.login("wrong").status_code, 400)
+        locked = self.login(self.PASSWORD)
+        self.assertEqual(locked.status_code, 429, "even the right password waits out the lock")
+        self.assertIn("Too many failed sign-in attempts", locked.json()["detail"])
+        self.assertGreater(int(locked.headers["Retry-After"]), 0)
+
+    def test_success_resets_the_count(self):
+        self.assertEqual(self.login("wrong").status_code, 400)
+        self.assertEqual(self.login("wrong").status_code, 400)
+        self.assertEqual(self.login(self.PASSWORD).status_code, 200)
+        for _ in range(2):
+            self.assertEqual(self.login("wrong").status_code, 400)
+        self.assertEqual(self.login(self.PASSWORD).status_code, 200)
+
+    def test_unknown_username_looks_like_a_wrong_password(self):
+        with mock.patch.object(main.pwd_context, "verify", wraps=main.pwd_context.verify) as verify:
+            response = self.login("anything", username="nobody")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["detail"], "Incorrect username or password")
+        verify.assert_called_once()
+
+    def test_old_weak_hash_is_upgraded_on_sign_in(self):
+        from passlib.hash import pbkdf2_sha256
+        weak = pbkdf2_sha256.using(rounds=29000).hash(self.PASSWORD)
+        main.conn.execute("UPDATE users SET hashed_password=? WHERE username='ann'", (weak,))
+        main.conn.commit()
+
+        self.assertEqual(self.login(self.PASSWORD).status_code, 200)
+        stored = main.conn.execute("SELECT hashed_password FROM users WHERE username='ann'").fetchone()[0]
+        self.assertIn(f"${main.PASSWORD_HASH_ROUNDS}$", stored)
+        self.assertEqual(self.login(self.PASSWORD).status_code, 200, "the upgraded hash still verifies")
 
 
 class SeriesLookupTests(unittest.TestCase):

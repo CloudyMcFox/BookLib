@@ -114,6 +114,7 @@ All settings live in `.env` (never committed — see `.env.example`).
 | `GUEST_TOKEN_EXPIRE_MINUTES` | Guest session lifetime (default `120`)             |
 | `GOOGLE_BOOKS_API_KEY` | Optional key for the Google Books fallback (recommended) |
 | `GOOGLE_BOOKS_ENABLED` | Set to `false` to disable the Google Books fallback |
+| `LOGIN_MAX_FAILURES` / `LOGIN_FAILURE_WINDOW_MINUTES` | Failed sign-ins allowed per username before it is locked, and over how long (default `5` / `15`) |
 | `HARDCOVER_API_TOKEN` | Optional Hardcover token for the best series data (see [Series lookup](#series-lookup)) |
 | `DEFAULT_SHELF_COLUMNS` / `DEFAULT_SHELF_ROWS` | Size of the shelf seeded on a new database (default `6` / `8`) |
 | `BACKEND_PORT`   | Loopback-only host port for API diagnostics (default `8882`)    |
@@ -534,6 +535,19 @@ VITE_API_BASE=http://localhost:8882 npm run dev
 - The backend refuses to start without a strong, non-example `SECRET_KEY`.
 - Back up `SECRET_KEY`; changing it invalidates every issued token.
 - There is no public registration; users are created with `create_user.py`.
+- Passwords must be at least 12 characters (`create_user.py` and
+  `change_password.py` enforce it). Passwords set before this rule are not
+  rejected, so change any shorter ones.
+- After `LOGIN_MAX_FAILURES` (default 5) failed sign-ins for a username within
+  `LOGIN_FAILURE_WINDOW_MINUTES` (default 15), `/token` refuses that username
+  with `429` and a `Retry-After` header until the oldest failure ages out, even
+  with the right password. Someone guessing can therefore keep an account locked
+  while they keep failing, but cannot get in. A successful sign-in resets the
+  count; restarting the backend clears all counts.
+- Unknown usernames take as long to reject as wrong passwords, so usernames
+  cannot be discovered from response times.
+- Passwords are hashed with PBKDF2-SHA256 at 600,000 rounds. Hashes made at the
+  old 29,000-round default are upgraded automatically at the next sign-in.
 - Guest access is disabled by default. Enabling it allows anyone who can reach
   the application to browse public catalogue fields and check out available
   books under a supplied name. Private notes, borrower identities, checkout
@@ -549,6 +563,30 @@ VITE_API_BASE=http://localhost:8882 npm run dev
 - Compose binds the frontend and backend to loopback. Put the frontend behind an
   HTTPS reverse proxy before exposing it to the Internet, and do not publish the
   plaintext backend port publicly.
+
+### Cloudflare in front of an Internet-facing server
+
+The backend limits guesses per username. Cloudflare can add limits per address
+and stop traffic before it reaches your network:
+
+1. **Only let Cloudflare reach the server.** A Cloudflare Tunnel (`cloudflared`
+   on the server, no open ports) is the simplest way. With an open port, allow
+   only [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) in the
+   firewall. Otherwise anyone who finds your IP address can skip every rule below.
+2. **Rate limit sign-ins.** In *Security → WAF → Rate limiting rules*, add a
+   rule for requests where *URI Path* equals `/token` and *Request Method*
+   equals `POST`, counted per IP, allowing 5 requests per 10 seconds, with
+   action *Block*. The Free plan fixes the period and block time at 10 seconds;
+   paid plans allow a longer period and block.
+3. **Block countries you never sign in from.** A custom WAF rule such as
+   `(http.host eq "books.example.com" and http.request.uri.path eq "/token" and not ip.src.country in {"US"})`
+   with action *Block*. Drop the path condition to block the whole site.
+4. **Use Block, never a challenge, on the API.** The iOS and Android apps and
+   the App Clip cannot solve a Cloudflare challenge, so *Managed Challenge*
+   actions, *Bot Fight Mode*, *I'm Under Attack* mode and Cloudflare Access in
+   front of the API break them. Leave those off for this host.
+5. Under *SSL/TLS*, set the mode to *Full (strict)* (or use the tunnel) and
+   turn on *Always Use HTTPS*.
 
 ## App Clip invocation service
 
