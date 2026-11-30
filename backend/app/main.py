@@ -13,6 +13,8 @@ import ipaddress
 import io
 import re
 import socket
+import threading
+import time
 from urllib.parse import quote, urljoin, urlsplit
 from fastapi.middleware.cors import CORSMiddleware
 import certifi
@@ -75,7 +77,20 @@ DEFAULT_SHELF_ROWS = int(os.environ.get("DEFAULT_SHELF_ROWS", 8))
 # Sanity limits so a typo cannot ask the UI to draw a million slots.
 MAX_SHELF_DIMENSION = 50
 
-pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+# 600,000 rounds is OWASP's current figure for PBKDF2-SHA256. Hashes made with
+# fewer (passlib's old default was 29,000) still verify, and are re-hashed at
+# this strength the next time their owner signs in.
+PASSWORD_HASH_ROUNDS = 600_000
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto",
+                           pbkdf2_sha256__default_rounds=PASSWORD_HASH_ROUNDS,
+                           pbkdf2_sha256__min_rounds=PASSWORD_HASH_ROUNDS)
+
+# Failed sign-ins allowed per username within the window before /token refuses
+# to check passwords for it. Counted per username rather than per address:
+# behind a reverse proxy every visitor can arrive from the same address, and
+# per-IP limits are better enforced at the edge (see README, Security notes).
+LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES", 5))
+LOGIN_FAILURE_WINDOW_SECONDS = int(os.environ.get("LOGIN_FAILURE_WINDOW_MINUTES", 15)) * 60
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/token")
 
 def get_conn():
@@ -1116,13 +1131,91 @@ def get_user(username: str):
     row = cur.fetchone()
     return dict(row) if row else None
 
+# Verified against when the username does not exist, so an unknown name takes
+# as long to reject as a wrong password and response times cannot be used to
+# find out which usernames are real.
+_DUMMY_PASSWORD_HASH = pwd_context.hash(os.urandom(16).hex())
+
+
 def authenticate_user(username: str, password: str):
     user = get_user(username)
     if not user:
+        pwd_context.verify(password, _DUMMY_PASSWORD_HASH)
         return False
-    if not verify_password(password, user['hashed_password']):
+    valid, new_hash = pwd_context.verify_and_update(password, user['hashed_password'])
+    if not valid:
         return False
+    if new_hash:
+        # An older, weaker hash: upgrade it now that we have the password.
+        conn.execute("UPDATE users SET hashed_password=? WHERE id=?", (new_hash, user['id']))
+        conn.commit()
     return user
+
+
+class LoginThrottle:
+    """Failed sign-ins per username, kept in memory.
+
+    Once a username has LOGIN_MAX_FAILURES failures inside the window, further
+    attempts are refused without checking the password until the oldest
+    failure ages out, so a guesser gets a handful of tries per window rather
+    than as many as it can send. Unknown usernames are counted the same way,
+    so the response does not reveal whether a name exists. A successful
+    sign-in clears the count. The worst a third party can do is keep one
+    account locked out while they keep failing; they cannot get in.
+
+    In memory is enough: the backend is a single process, and a restart
+    clearing the counts only hands a guesser one more window."""
+
+    MAX_TRACKED = 10_000
+
+    def __init__(self, max_failures: int, window_seconds: int):
+        self.max_failures = max_failures
+        self.window = window_seconds
+        self._failures: dict = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(username: str) -> str:
+        return (username or '').strip().lower()
+
+    def _recent(self, key: str, now: float) -> list:
+        recent = [t for t in self._failures.get(key, []) if now - t < self.window]
+        if recent:
+            self._failures[key] = recent
+        else:
+            self._failures.pop(key, None)
+        return recent
+
+    def retry_after(self, username: str, now: Optional[float] = None) -> int:
+        """Seconds until this username may try again; 0 if it may now."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            recent = self._recent(self._key(username), now)
+            if len(recent) < self.max_failures:
+                return 0
+            # Allowed again once enough failures age out to drop below the limit.
+            unlock_at = recent[len(recent) - self.max_failures] + self.window
+            return max(1, int(unlock_at - now + 0.999))
+
+    def record_failure(self, username: str, now: Optional[float] = None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            if len(self._failures) >= self.MAX_TRACKED:
+                # Drop expired entries; if a flood of made-up names still fills
+                # the table, start over rather than grow without bound.
+                for key in list(self._failures):
+                    self._recent(key, now)
+                if len(self._failures) >= self.MAX_TRACKED:
+                    self._failures.clear()
+            key = self._key(username)
+            self._failures[key] = self._recent(key, now) + [now]
+
+    def reset(self, username: str):
+        with self._lock:
+            self._failures.pop(self._key(username), None)
+
+
+login_throttle = LoginThrottle(LOGIN_MAX_FAILURES, LOGIN_FAILURE_WINDOW_SECONDS)
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode = data.copy()
@@ -2264,9 +2357,18 @@ def health():
 
 @app.post("/token", response_model=Token)
 def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends()):
+    wait = login_throttle.retry_after(form_data.username)
+    if wait:
+        minutes = max(1, round(wait / 60))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed sign-in attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+            headers={"Retry-After": str(wait)})
     user = authenticate_user(form_data.username, form_data.password)
     if not user:
+        login_throttle.record_failure(form_data.username)
         raise HTTPException(status_code=400, detail="Incorrect username or password")
+    login_throttle.reset(form_data.username)
     access_token = create_access_token(data={"sub": user['username'], "role": ROLE_ADMIN})
     return {"access_token": access_token, "token_type": "bearer"}
 
